@@ -149,13 +149,23 @@ def visualize_reconstructions(
     targets = targets[:max_samples]
     masks = masks[:max_samples]
     
-    reconstructed = np.clip(reconstructed, 0, 1)
+    # Targets are only guaranteed to lie in [0, 1] with percentile_norm; other
+    # transforms (arcsinh, log1p, global/experiment normalization, none) give arbitrary
+    # ranges. Casting such values to uint8 wraps around (e.g. 1.7*255 -> 177) instead
+    # of saturating, so rescale per sample/channel using the target's min/max, then clip.
+    # Reduce over (T, H, W) -> shape (N, 1, 1, 1, C), shared by target and reconstruction.
+    lo = np.min(targets, axis=(1, 2, 3), keepdims=True)
+    hi = np.max(targets, axis=(1, 2, 3), keepdims=True)
+    scale = np.maximum(hi - lo, 1e-8)
+
+    targets = np.clip((targets - lo) / scale, 0, 1)
+    reconstructed = np.clip((reconstructed - lo) / scale, 0, 1)
     masked_view = targets * (1 - masks) + 0.5 * masks
     combined = targets * (1 - masks) + reconstructed * masks
 
-    masked_view = (masked_view * 255).astype(np.uint8)
-    combined = (combined * 255).astype(np.uint8)
-    target = (targets * 255).astype(np.uint8)
+    masked_view = np.round(masked_view * 255).astype(np.uint8)
+    combined = np.round(combined * 255).astype(np.uint8)
+    target = np.round(targets * 255).astype(np.uint8)
 
     metrics = {}
 
