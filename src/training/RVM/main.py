@@ -1,6 +1,5 @@
 import functools
 import re
-import yaml
 import numpy as np
 from tqdm import tqdm
 from absl import app, flags
@@ -14,7 +13,7 @@ import wandb
 import json
 import pandas as pd
 
-from utils.model import get_rvm, get_optimizer, BaselinePatcher
+from utils.model import get_rvm, get_optimizer
 from utils.logging import get_exp_name, setup_wandb
 from utils.dataloader import (
     create_train_val_datasets,
@@ -22,7 +21,9 @@ from utils.dataloader import (
     prepare_rvm_src_tgt_pairs,
     batch_iterator,
 )
-from utils.evaluation import partial_evaluation, downstream_evaluation
+from utils.evaluation import partial_evaluation
+from utils.downstream import fast_downstream_evaluation
+from utils.eval_bank import BankClipReader, check_bank_compatible, load_bank
 from utils.loss import update_model
 
 FLAGS = flags.FLAGS
@@ -35,17 +36,31 @@ flags.DEFINE_integer("eval_steps", 250, "Number of steps for evaluation.")
 flags.DEFINE_integer("eval_interval", 25_000, "Evaluation interval.")
 flags.DEFINE_integer("save_interval", 50_000, "Saving interval.")
 
-flags.DEFINE_integer("downstream_interval", 100_000, "Downstream training interval.")
-flags.DEFINE_integer("downstream_train_steps", 10_000, "Number of steps for downstream training.")
-flags.DEFINE_integer("downstream_eval_interval", 2_000, "Downstream evaluation interval.")
-flags.DEFINE_integer("downstream_eval_steps", 250, "Number of steps for downstream evaluation.")
+flags.DEFINE_integer("downstream_interval", 100_000, "Downstream (probing) evaluation interval.")
+flags.DEFINE_string(
+    "eval_bank",
+    None,
+    "Path to the evaluation bank CSV (see make_eval_bank.py). Without it, probing is skipped.",
+)
+flags.DEFINE_integer(
+    "downstream_clips_per_video", 25, "Bank clips per video used for probing during training."
+)
+flags.DEFINE_integer("downstream_frames", 4, "Clip frames used for probing during training.")
+flags.DEFINE_float("downstream_lambda", 1e-4, "L2 strength of the probes during training.")
+flags.DEFINE_integer(
+    "downstream_folds", 5, "Folds (grouped by experiment) for probing during training."
+)
+flags.DEFINE_list(
+    "downstream_probes", ["linear", "knn"], "Probes used during training: linear and / or knn."
+)
+flags.DEFINE_list(
+    "downstream_features",
+    ["all", "channels"],
+    "Features probed during training: 'all' (channels encoded together), 'channels' (each "
+    "channel encoded alone) and / or channel names.",
+)
 
 flags.DEFINE_string("dataset_path", "toy_dataset.zarr", "Path to the train dataset.")
-flags.DEFINE_string(
-    "downstream_dataset_split_config",
-    "downstream_split.yaml",
-    "Path to the downstream dataset split config file.",
-)
 flags.DEFINE_string("save_dir", "checkpoints", "Directory to save model checkpoints.")
 
 flags.DEFINE_float("learning_rate", 1e-4, "Learning rate for the optimizer.")
@@ -110,8 +125,6 @@ flags.DEFINE_string(
 )
 flags.DEFINE_boolean("eval_only", False, "Whether to only run evaluation without training.")
 
-flags.DEFINE_boolean("baseline_model", False, "Whether to use a naive baseline model.")
-
 flags.register_validator(
     "max_offset",
     lambda v: v < 64,
@@ -126,12 +139,6 @@ def set_seed(seed):
     # NumPy. Note: batch_iterator's worker threads draw from this shared state in
     # nondeterministic order, so data sampling is not reproducible across runs.
     np.random.seed(seed)
-
-
-def load_split_config(config_path):
-    with open(config_path, "r") as f:
-        config = yaml.safe_load(f)
-    return config
 
 
 def initialize_model(model, rng_key):
@@ -181,9 +188,7 @@ def main(_):
         channel_names_list=FLAGS.channel_names.split(),
     )
 
-    downstream_split_config = load_split_config(FLAGS.downstream_dataset_split_config)
-
-    train_dataset, val_dataset, downstream_datasets = (
+    train_dataset, val_dataset = (
         create_train_val_datasets(
             zarr_path=FLAGS.dataset_path,
             clip_frames=FLAGS.clip_frames,
@@ -191,39 +196,45 @@ def main(_):
             acq_freq=FLAGS.acq_freq,
             channel_names_list=FLAGS.channel_names.split(),
             transform_pipeline=transform_pipeline,
-            downstream_split_config=downstream_split_config,
         )
     )
+
+    if FLAGS.eval_bank is not None:
+        check_bank_compatible(FLAGS.eval_bank, FLAGS.dataset_path, FLAGS.clip_size, FLAGS.acq_freq)
+        bank = load_bank(FLAGS.eval_bank, max_clips_per_video=FLAGS.downstream_clips_per_video)
+        bank_reader = BankClipReader(
+            zarr_path=FLAGS.dataset_path,
+            clip_size=FLAGS.clip_size,
+            acq_freq=FLAGS.acq_freq,
+            channel_names_list=FLAGS.channel_names.split(),
+            transform_pipeline=transform_pipeline,
+        )
+        print(f"Probing on {len(bank)} bank clips from {bank['video'].nunique()} videos.")
+    else:
+        print("No --eval_bank given: downstream probing is skipped.")
+
+    def run_downstream(params):
+        if FLAGS.eval_bank is None:
+            return {}, []
+        return fast_downstream_evaluation(
+            model,
+            params,
+            bank_reader,
+            bank,
+            channel_names_list=FLAGS.channel_names.split(),
+            frames=FLAGS.downstream_frames,
+            lam=FLAGS.downstream_lambda,
+            n_folds=FLAGS.downstream_folds,
+            feats=FLAGS.downstream_features,
+            probes=FLAGS.downstream_probes,
+            batch_size=FLAGS.batch_size,
+        )
 
     os.makedirs(FLAGS.save_dir, exist_ok=True)
     flags_dict = FLAGS.flag_values_dict()
 
     with open(os.path.join(FLAGS.save_dir, "config.json"), "w") as f:
         json.dump(flags_dict, f, indent=4)
-
-    if FLAGS.baseline_model:
-        baseline_model = BaselinePatcher(patch_size=(16, 16))
-        eval_key, rng_key = jax.random.split(rng_key)
-        downstream_metrics, results_csv = downstream_evaluation(
-            foundation_model=baseline_model,
-            foundation_model_params={},
-            downstream_datasets=downstream_datasets,
-            downstream_train_steps=FLAGS.downstream_train_steps,
-            downstream_eval_interval=FLAGS.downstream_eval_interval,
-            downstream_eval_steps=FLAGS.downstream_eval_steps,
-            batch_size=FLAGS.batch_size,
-            base_lr=FLAGS.learning_rate,
-            grad_accumulation_steps=FLAGS.grad_accumulation_steps,
-            main_training_step=0,
-            full_eval=True,
-            rng_key=eval_key,
-        )
-
-        results_csv_path = os.path.join(FLAGS.save_dir, "downstream_results.csv")
-        df = pd.DataFrame(results_csv)
-        df.to_csv(results_csv_path, index=False)
-
-        return  # Exit after evaluating the baseline model
 
     model = get_rvm(
         num_channels=len(FLAGS.channel_names.split()),
@@ -281,21 +292,7 @@ def main(_):
         FLAGS.var_scaled_loss,
         eval_key,
     )
-    downstream_eval_key, rng_key = jax.random.split(rng_key)
-    downstream_metrics, results_csv = downstream_evaluation(
-        foundation_model=model,
-        foundation_model_params=params,
-        downstream_datasets=downstream_datasets,
-        downstream_train_steps=FLAGS.downstream_train_steps,
-        downstream_eval_interval=FLAGS.downstream_eval_interval,
-        downstream_eval_steps=FLAGS.downstream_eval_steps,
-        batch_size=FLAGS.batch_size,
-        base_lr=FLAGS.learning_rate,
-        grad_accumulation_steps=FLAGS.grad_accumulation_steps,
-        main_training_step=step,
-        full_eval=True if FLAGS.eval_only else False,
-        rng_key=downstream_eval_key,
-    )
+    downstream_metrics, results_csv = run_downstream(params)
     init_metrics.update(downstream_metrics)
     init_metrics.update({"fd_step": step})
     wandb.log(init_metrics)
@@ -400,21 +397,7 @@ def main(_):
                 metrics.update(eval_metrics)
 
             if step % FLAGS.downstream_interval == 0:
-                downstream_eval_key, rng_key = jax.random.split(rng_key)
-                downstream_metrics, results_csv = downstream_evaluation(
-                    foundation_model=model,
-                    foundation_model_params=params,
-                    downstream_datasets=downstream_datasets,
-                    downstream_train_steps=FLAGS.downstream_train_steps,
-                    downstream_eval_interval=FLAGS.downstream_eval_interval,
-                    downstream_eval_steps=FLAGS.downstream_eval_steps,
-                    batch_size=FLAGS.batch_size,
-                    base_lr=FLAGS.learning_rate,
-                    grad_accumulation_steps=FLAGS.grad_accumulation_steps,
-                    main_training_step=step,
-                    full_eval=False,
-                    rng_key=downstream_eval_key,
-                )
+                downstream_metrics, _ = run_downstream(params)
                 metrics.update(downstream_metrics)
 
             if step % FLAGS.save_interval == 0:

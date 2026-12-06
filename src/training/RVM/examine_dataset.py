@@ -140,12 +140,7 @@ def main(_):
         channel_names_list=FLAGS.channel_names.split(),
     )
 
-    dummy_downstream_split_config = {
-        "train": None,
-        "test": None,
-    }
-
-    train_dataset, _, _ = (
+    train_dataset, _ = (
         create_train_val_datasets(
             zarr_path=FLAGS.dataset_path,
             clip_frames=FLAGS.clip_frames,
@@ -153,7 +148,6 @@ def main(_):
             acq_freq=FLAGS.acq_freq,
             channel_names_list=FLAGS.channel_names.split(),
             transform_pipeline=transform_pipeline,
-            downstream_split_config=dummy_downstream_split_config,
         )
     )
 

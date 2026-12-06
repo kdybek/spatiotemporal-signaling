@@ -11,9 +11,6 @@ from threading import Event
 from utils.normalization_stats import GLOBAL_CHANNEL_STATS, EXPERIMENT_CHANNEL_STATS
 
 
-DOWNSTREAM_EVAL_FRAMES = 4  # Number of frames to use for downstream evaluation (ugly constant for now)
-
-
 def percentile_norm(video):
     for c in range(video.shape[1]):  # per channel
         p1, p99 = np.percentile(video[:, c], (1, 99))
@@ -80,27 +77,32 @@ def find_chunk_size(zarr_chunk, frames):
     return zarr_chunk
 
 
-def get_clip(
-        root, 
-        video_name, 
-        clip_frames, 
-        clip_size, 
-        acq_freq, 
-        channel_names_list, 
-        random_crop, 
-        num_available_channels=3, 
-        validation=False,
-        downstream=False
-    ):
-    assert not (downstream and not random_crop), "Downstream evaluation requires random cropping to be enabled."
+def get_channel_selection(video_metadata, channel_names_list, num_available_channels=3):
+    """Map the requested channels onto the channels stored in a video.
 
-    video_shape = root[video_name].shape
-    video_metadata = root[video_name].attrs["Metadata"]
+    Returns:
+        channel_indices: For each name in channel_names_list, its index on the video's C axis
+            (0 as a placeholder for channels the video does not have).
+        channel_inds: Indices into channel_names_list of the channels fed to the model: the
+            present channels first, truncated to num_available_channels.
+        num_present: How many entries of channel_inds are channels the video actually has.
+    """
     channel_indices = [video_metadata.get(f"{name}_idx", 0) for name in channel_names_list]
     channel_mask = [video_metadata.get(f"{name}_idx", 10000) for name in channel_names_list]
     channel_mask = np.array(channel_mask) < 10000  # True for channels that are present
     channel_inds = np.argsort(~channel_mask, kind='stable')[:num_available_channels]
-    T, C, H, W = video_shape
+    num_present = int(min(channel_mask.sum(), num_available_channels))
+    return channel_indices, channel_inds, num_present
+
+
+def get_clip_geometry(video_metadata, clip_size, acq_freq):
+    """Frame step and crop size (in stored pixels) needed to cut a clip from a video.
+
+    Returns:
+        step: Number of stored frames between consecutive clip frames.
+        crop_size: Side of the crop in stored pixels (2 * clip_size for 40x videos).
+        downsample_2x: Whether the crop has to be downsampled 2x to clip_size.
+    """
     original_acq_freq = video_metadata["Acq_freq_min"]
     magnification = video_metadata["Magnification"]
     step = acq_freq / original_acq_freq
@@ -112,12 +114,31 @@ def get_clip(
     step = int(round(step))
 
     if magnification == 40:
-        downsample_2x = True
-        clip_size *= 2  # We need to double the clip size to get the same field of view
+        return step, 2 * clip_size, True  # Double the crop to get the same field of view
     elif magnification == 20:
-        downsample_2x = False
+        return step, clip_size, False
     else:
         raise ValueError(f"Unsupported Magnification {magnification}")
+
+
+def get_clip(
+        root,
+        video_name,
+        clip_frames,
+        clip_size,
+        acq_freq,
+        channel_names_list,
+        random_crop,
+        num_available_channels=3,
+        validation=False,
+    ):
+    video_shape = root[video_name].shape
+    video_metadata = root[video_name].attrs["Metadata"]
+    channel_indices, channel_inds, _ = get_channel_selection(
+        video_metadata, channel_names_list, num_available_channels
+    )
+    T, C, H, W = video_shape
+    step, clip_size, downsample_2x = get_clip_geometry(video_metadata, clip_size, acq_freq)
 
     # Total frames needed to get clip_frames with the given step
     min_frames_needed = clip_frames * step - (step - 1)
@@ -132,10 +153,6 @@ def get_clip(
         start_t = np.random.randint(0, T - min_frames_needed + 1)
         start_h = np.random.randint(0, H - clip_size + 1)
         start_w = np.random.randint(0, W - clip_size + 1)
-        if downstream:
-            start_t2 = np.random.randint(0, T - min_frames_needed + 1)
-            start_h2 = np.random.randint(0, H - clip_size + 1)
-            start_w2 = np.random.randint(0, W - clip_size + 1)
     else:
         start_t = (T - min_frames_needed) // 2
         start_h = (H - clip_size) // 2
@@ -146,41 +163,14 @@ def get_clip(
     start_t = snap_to_chunk_size(start_t, optimal_chunk_size_t)
     start_h = snap_to_chunk_size(start_h, root[video_name].chunks[2])
     start_w = snap_to_chunk_size(start_w, root[video_name].chunks[3])
-    if downstream:
-        start_t2 = snap_to_chunk_size(start_t2, optimal_chunk_size_t)
-        start_h2 = snap_to_chunk_size(start_h2, root[video_name].chunks[2])
-        start_w2 = snap_to_chunk_size(start_w2, root[video_name].chunks[3])
-
-        while start_t == start_t2:
-            start_t2 = np.random.randint(0, T - min_frames_needed + 1)
-            start_t2 = snap_to_chunk_size(start_t2, optimal_chunk_size_t)
 
     clip = root[video_name][start_t:start_t + min_frames_needed:step, channel_indices,
                             start_h:start_h + clip_size, start_w:start_w + clip_size]
 
-    if downstream:
-        clip_same_loc_t2 = root[video_name][start_t2:start_t2 + min_frames_needed:step, channel_indices,
-                                            start_h:start_h + clip_size, start_w:start_w + clip_size]
-        clip_diff_loc_t2 = root[video_name][start_t2:start_t2 + min_frames_needed:step, channel_indices,
-                                            start_h2:start_h2 + clip_size, start_w2:start_w2 + clip_size]
-
     if downsample_2x:
         clip = downsample_video_2x(clip)
-        if downstream:
-            clip_same_loc_t2 = downsample_video_2x(clip_same_loc_t2)
-            clip_diff_loc_t2 = downsample_video_2x(clip_diff_loc_t2)
 
-    if not downstream:
-        return clip, channel_inds
-    else:
-        return {
-            "clip": clip,
-            "channel_inds": channel_inds,
-            "clip_same_loc_t2": clip_same_loc_t2,
-            "clip_diff_loc_t2": clip_diff_loc_t2,
-            "t1": start_t,
-            "t2": start_t2,
-        }
+    return clip, channel_inds
 
 
 STATS_NORM_TRANSFORMS = ("global_norm", "experiment_norm")
@@ -328,83 +318,13 @@ class ZarrVideoDataset():
         return all_metadata
 
 
-class ZarrVideoDownstreamDataset():
-    def __init__(
-        self,
-        root,
-        video_names,
-        clip_frames,
-        clip_size,
-        acq_freq,
-        channel_names_list,
-        transform_pipeline,
-    ):
-        self.root = root
-        self.video_names = video_names
-        self.clip_frames = clip_frames
-        self.clip_size = clip_size
-        self.acq_freq = acq_freq
-        self.channel_names_list = channel_names_list
-        self.transform_pipeline = transform_pipeline
-
-    def __len__(self):
-        return len(self.video_names)
-
-    def __getitem__(self, idx):
-        video_name = self.video_names[idx]
-        out = get_clip(
-            self.root,
-            video_name,
-            self.clip_frames,
-            self.clip_size,
-            self.acq_freq,
-            self.channel_names_list,
-            random_crop=True,
-            downstream=True
-        )
-
-        clip = out["clip"]
-        clip_same_loc_t2 = out["clip_same_loc_t2"]
-        clip_diff_loc_t2 = out["clip_diff_loc_t2"]
-        t1 = out["t1"]
-        t2 = out["t2"]
-        channel_inds = out["channel_inds"]
-
-        metadata = self.root[video_name].attrs["Metadata"]
-
-        clip = clip.astype("float32")
-        clip_same_loc_t2 = clip_same_loc_t2.astype("float32")
-        clip_diff_loc_t2 = clip_diff_loc_t2.astype("float32")
-        clip = self.transform_pipeline(clip, metadata)
-        clip_same_loc_t2 = self.transform_pipeline(clip_same_loc_t2, metadata)
-        clip_diff_loc_t2 = self.transform_pipeline(clip_diff_loc_t2, metadata)
-
-        return {
-            "clip": clip,
-            "clip_same_loc_t2": clip_same_loc_t2,
-            "clip_diff_loc_t2": clip_diff_loc_t2,
-            "t1": t1,
-            "t2": t2,
-            "channel_inds": channel_inds,
-            "metadata": metadata
-        }
-
-    def get_all_metadata(self):
-        all_metadata = []
-        for video_name in self.video_names:
-            metadata = self.root[video_name].attrs["Metadata"]
-            all_metadata.append(metadata)
-        return all_metadata
-
-
 # Usefull for debugging
 class DummyDataset():
-    def __init__(self, clip_frames, clip_size, acq_freq, channel_names_list, downstream):
+    def __init__(self, clip_frames, clip_size, acq_freq, channel_names_list):
         self.clip_frames = clip_frames
         self.clip_size = clip_size
         self.acq_freq = acq_freq
         self.channel_names_list = channel_names_list
-        self.downstream = downstream
 
     def __len__(self):
         return 8  # Arbitrary length for the dummy dataset
@@ -416,24 +336,7 @@ class DummyDataset():
         channel_inds = np.arange(len(self.channel_names_list) - 1)  # Dummy channel indices
         metadata = {"Cell_type": f"{idx%3}", "Inhibitor": f"{idx%4}", "Path": f"video_{idx%5}"}  # Dummy metadata
 
-        if self.downstream:
-            # Generate dummy clips for downstream evaluation
-            clip_same_loc_t2 = np.random.rand(self.clip_frames, len(self.channel_names_list), self.clip_size, self.clip_size).astype("float32")
-            clip_diff_loc_t2 = np.random.rand(self.clip_frames, len(self.channel_names_list), self.clip_size, self.clip_size).astype("float32")
-            t1 = np.random.randint(0, 100)  # Dummy time index for t1
-            t2 = np.random.randint(0, 100)  # Dummy time index for t2
-
-            return {
-                "clip": video,
-                "clip_same_loc_t2": clip_same_loc_t2,
-                "clip_diff_loc_t2": clip_diff_loc_t2,
-                "t1": t1,
-                "t2": t2,
-                "channel_inds": channel_inds,
-                "metadata": metadata
-            }
-        else:
-            return video, channel_inds, metadata
+        return video, channel_inds, metadata
 
     def get_all_metadata(self):
         return [
@@ -447,15 +350,9 @@ def create_train_val_dummy_datasets(
     acq_freq,
     channel_names_list,
 ):
-    downstream_dict = {}
-    for frames in [1, 2, 4, 8, 16]:
-        downstream_dict[f"train_{frames}frames"] = DummyDataset(frames, clip_size, acq_freq, channel_names_list, downstream=True)
-        downstream_dict[f"test_{frames}frames"] = DummyDataset(frames, clip_size, acq_freq, channel_names_list, downstream=True)
-
     return (
-        DummyDataset(clip_frames, clip_size, acq_freq, channel_names_list, downstream=False), 
-        DummyDataset(clip_frames, clip_size, acq_freq, channel_names_list, downstream=False),
-        downstream_dict
+        DummyDataset(clip_frames, clip_size, acq_freq, channel_names_list),
+        DummyDataset(clip_frames, clip_size, acq_freq, channel_names_list),
     )
 
 
@@ -466,7 +363,6 @@ def create_train_val_datasets(
     acq_freq,
     channel_names_list,
     transform_pipeline,
-    downstream_split_config,
     augment_train=True,
     augment_val=False,
     random_crop_train=True,
@@ -485,15 +381,9 @@ def create_train_val_datasets(
     train_root = root["train"]
     val_root = root["val"]
 
-    def get_valid_video_names(zarr_group, experiments_list=None):
+    def get_valid_video_names(zarr_group):
         valid_video_names = []
         for video_name in zarr_group:
-            if experiments_list is not None:
-                metadata = zarr_group[video_name].attrs["Metadata"]
-                experiment_name = metadata["Path"]
-                if experiment_name not in experiments_list:
-                    continue
-
             try:
                 get_clip(
                     root=zarr_group,
@@ -514,13 +404,9 @@ def create_train_val_datasets(
 
     train_video_names = get_valid_video_names(train_root)
     val_video_names = get_valid_video_names(val_root)
-    downstream_train_video_names = get_valid_video_names(val_root, downstream_split_config["train"])
-    downstream_test_video_names = get_valid_video_names(val_root, downstream_split_config["test"])
 
     print(f"Using {len(train_video_names)} videos for training and {
           len(val_video_names)} videos for testing.")
-    print(f"Using {len(downstream_train_video_names)} videos for downstream training and {
-          len(downstream_test_video_names)} videos for downstream testing.")
 
     train_dataset = ZarrVideoDataset(
         root=train_root,
@@ -546,22 +432,7 @@ def create_train_val_datasets(
         random_crop=random_crop_val,
     )
 
-    downstream_datasets = {}
-
-    for split_name, video_names in [("train", downstream_train_video_names), ("test", downstream_test_video_names)]:
-        for frames in [1, 2, 4, 8, 16]:
-            dataset_key = f"{split_name}_{frames}frames"
-            downstream_datasets[dataset_key] = ZarrVideoDownstreamDataset(
-                root=val_root,
-                video_names=video_names,
-                clip_frames=frames,
-                clip_size=clip_size,
-                acq_freq=acq_freq,
-                channel_names_list=channel_names_list,
-                transform_pipeline=transform_pipeline,
-            )
-
-    return train_dataset, val_dataset, downstream_datasets
+    return train_dataset, val_dataset
 
 
 class _WorkerError:
@@ -613,34 +484,13 @@ def batch_iterator(
                         raise s.exc
                 remaining -= n
 
-                if isinstance(samples[0], dict):
-                    clips = [sample["clip"] for sample in samples]
-                    channel_inds = [sample["channel_inds"] for sample in samples]
-                    metadata = [sample["metadata"] for sample in samples]
-                    clips_same_loc_t2 = [sample["clip_same_loc_t2"] for sample in samples]
-                    clips_diff_loc_t2 = [sample["clip_diff_loc_t2"] for sample in samples]
-                    t1s = [sample["t1"] for sample in samples]
-                    t2s = [sample["t2"] for sample in samples]
+                clips, channel_inds, metadata = zip(*samples)
 
-                    batch = {
-                        "clip": np.stack(clips),
-                        "clip_same_loc_t2": np.stack(clips_same_loc_t2),
-                        "clip_diff_loc_t2": np.stack(clips_diff_loc_t2),
-                        "channel_inds": np.stack(channel_inds),
-                        "t1": np.array(t1s),
-                        "t2": np.array(t2s),
-                        "metadata": list(metadata),    
-                    }
-                    yield batch
-
-                else:
-                    clips, channel_inds, metadata = zip(*samples)
-
-                    yield (
-                        np.stack(clips),
-                        np.stack(channel_inds),
-                        list(metadata),
-                    )
+                yield (
+                    np.stack(clips),
+                    np.stack(channel_inds),
+                    list(metadata),
+                )
 
             # Propagate worker exceptions
             for f in futures:

@@ -497,94 +497,6 @@ class MultiChannelDetokenizer(nn.Module):
         return detokenized
 
 
-class AttentionPooling(nn.Module):
-    """Learnable attention pooling."""
-
-    @nn.compact
-    def __call__(self, tokens):
-        """
-        Args:
-            tokens: (..., N, D)
-
-        Returns:
-            pooled: (..., D)
-            weights: (..., N)
-        """
-        scores = nn.Dense(
-            features=1,
-            kernel_init=nn.initializers.lecun_uniform(),
-            bias_init=nn.initializers.zeros,
-        )(tokens)
-
-        weights = jax.nn.softmax(scores, axis=-2)
-        pooled = jnp.sum(weights * tokens, axis=-2)
-        weights = jnp.squeeze(weights, axis=-1)
-
-        return pooled, weights
-
-
-class AttentionPoolingClassifier(nn.Module):
-    """Classifier with attention pooling."""
-
-    num_classes: int
-
-    @nn.compact
-    def __call__(self, tokens):
-        """
-        Args:
-            tokens: (..., N, D)
-
-        Returns:
-            logits: (..., num_classes)
-            attention_weights: (..., N)
-        """
-        pooled, attention_weights = AttentionPooling()(tokens)
-        pooled = nn.LayerNorm()(pooled)
-        logits = nn.Dense(
-            features=self.num_classes,
-            kernel_init=nn.initializers.xavier_uniform(),
-            bias_init=nn.initializers.zeros,
-        )(pooled)
-
-        return {
-            "logits": logits,
-            "attention_weights": attention_weights,
-        }
-
-
-class AttentionPoolingOrderClassifier(nn.Module):
-    """Classifier with attention pooling."""
-
-    @nn.compact
-    def __call__(self, tokens1, tokens2):
-        """
-        Args:
-            tokens1: (..., N, D)
-            tokens2: (..., N, D)
-
-        Returns:
-            logits: (..., num_classes)
-            attention_weights1: (..., N)
-            attention_weights2: (..., N)
-        """
-        attention_pooler = AttentionPooling()
-
-        pooled1, attention_weights1 = attention_pooler(tokens1)
-        pooled2, attention_weights2 = attention_pooler(tokens2)
-        pooled = nn.LayerNorm()(pooled1 - pooled2)
-        logits = nn.Dense(
-            features=2,
-            kernel_init=nn.initializers.xavier_uniform(),
-            bias_init=nn.initializers.zeros,
-        )(pooled)
-
-        return {
-            "logits": logits,
-            "attention_weights1": attention_weights1,
-            "attention_weights2": attention_weights2,
-        }
-
-
 def random_masking_with_shared_dim(rng_key, tokens, mask_ratio, share_S):
     """Random masking: shuffle tokens and return visible/masked split info.
 
@@ -637,35 +549,37 @@ def random_masking_with_shared_dim(rng_key, tokens, mask_ratio, share_S):
     return visible_tokens, inds_restore, mask
 
 
-class BaselinePatcher(nn.Module):
-    """Baseline patcher that extracts patches from the input frames."""
+class ChannelStatsBaseline(nn.Module):
+    """Baseline whose features are the mean and std of every channel of the clip.
 
-    patch_size: tuple[int, int]
+    The statistics are taken over all frames and pixels of the (preprocessed) clip. To fit the
+    token interface of the probes, encode returns one token per channel slot:
+    (B, 1, c, 1, 1, 2 * num_channels), where token j holds [mean, std] of channel channel_inds[j]
+    in that channel's block of the vector and zeros elsewhere. Hence mean pooling over the tokens
+    gives every encoded channel's mean and std (scaled by 1 / c), and encoding a single channel
+    gives that channel's mean and std.
+    """
+
+    num_channels: int
 
     @property
     def latent_emb_dim(self):
-        return self.patch_size[0] * self.patch_size[1]
+        return 2 * self.num_channels
 
     def __call__(self, src_frames, channel_inds):
-        # src_frames: (B, T, H, W, C)
-        # channel_inds: (B, c)
+        # src_frames: (B, T, H, W, C), channel_inds: (B, c)
+        frames = jnp.take_along_axis(
+            src_frames, channel_inds[:, None, None, None, :], axis=-1
+        ).astype(jnp.float32)
+        B, c = channel_inds.shape
 
-        src_frames = jnp.take_along_axis(src_frames, channel_inds[:, None, None, None, :], axis=-1)
+        stats = jnp.stack(
+            [frames.mean(axis=(1, 2, 3)), frames.std(axis=(1, 2, 3))], axis=-1
+        )  # (B, c, 2)
+        slots = jax.nn.one_hot(channel_inds, self.num_channels, dtype=jnp.float32)  # (B, c, C)
+        tokens = (slots[..., :, None] * stats[..., None, :]).reshape(B, c, 2 * self.num_channels)
 
-        assert src_frames.shape[-1] == channel_inds.shape[-1], "Number of channels in src_frames must match channel_inds."
-
-        B, T, H, W, c = src_frames.shape
-        h, w = self.patch_size
-        assert H % h == 0 and W % w == 0, "Frame dimensions must be divisible by patch size."
-
-        # Reshape to extract patches
-        features = einops.rearrange(
-            src_frames,
-            "b t (h ph) (w pw) c -> b t c h w (ph pw)",
-            ph=h,
-            pw=w,
-        )
-        return features
+        return tokens[:, None, :, None, None, :]
 
     def encode(self, source_frames, channel_inds):
         return self(source_frames, channel_inds)
