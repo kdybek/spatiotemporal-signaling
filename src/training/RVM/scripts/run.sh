@@ -25,4 +25,5 @@ python main.py --dataset_path $SCRATCH/geminin_drugs.zarr \
                --save_dir checkpoints/rvm_multi_Ch_exp_norm \
                --channel_names "Ch_H2B Ch_ERK-KTR Ch_AKT-KTR Ch_Geminin" \
                --transforms "arcsinh butterworth experiment_norm" \
-               --src_masking_ratio 0.0
+               --src_masking_ratio 0.0 \
+               --eval_bank eval_bank/bank_v1.csv
