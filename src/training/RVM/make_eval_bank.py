@@ -7,7 +7,6 @@ Example:
 
 from datetime import datetime
 
-import yaml
 from absl import app, flags
 
 from utils.eval_bank import BANK_FRAMES, create_bank, save_bank
@@ -15,16 +14,11 @@ from utils.eval_bank import BANK_FRAMES, create_bank, save_bank
 FLAGS = flags.FLAGS
 
 flags.DEFINE_string("dataset_path", None, "Path to the zarr dataset.", required=True)
-flags.DEFINE_string("group", "val", "Zarr group (split) the bank clips come from.")
-flags.DEFINE_string(
-    "split_config",
-    "downstream_split.yaml",
-    "YAML with lists of experiment paths; the bank covers all listed experiments.",
-)
+flags.DEFINE_string("group", "val", "Zarr group (split) the bank clips come from (all its videos).")
 flags.DEFINE_string("output", "eval_bank/bank_v1.csv", "Output CSV (a .json with the settings is written next to it).")
 flags.DEFINE_integer("clip_size", 256, "Clip side in model pixels (40x crops are twice as large and downsampled).")
 flags.DEFINE_float("acq_freq", 15.0, "Acquisition frequency (minutes) of the clips.")
-flags.DEFINE_integer("clips_per_video", 200, "Clips per video.")
+flags.DEFINE_integer("clips_per_video", 500, "Clips per video.")
 flags.DEFINE_integer("max_frames", max(BANK_FRAMES), "Longest clip (frames) the bank must allow.")
 flags.DEFINE_integer(
     "min_gap_frames",
@@ -35,12 +29,8 @@ flags.DEFINE_integer("seed", 0, "Random seed.")
 
 
 def main(_):
-    with open(FLAGS.split_config) as f:
-        split_config = yaml.safe_load(f)
-
     bank, skipped = create_bank(
         zarr_path=FLAGS.dataset_path,
-        split_config=split_config,
         clip_size=FLAGS.clip_size,
         acq_freq=FLAGS.acq_freq,
         clips_per_video=FLAGS.clips_per_video,
@@ -56,7 +46,6 @@ def main(_):
     info = {
         "dataset_path": FLAGS.dataset_path,
         "group": FLAGS.group,
-        "split_config": FLAGS.split_config,
         "clip_size": FLAGS.clip_size,
         "acq_freq": FLAGS.acq_freq,
         "clips_per_video": FLAGS.clips_per_video,

@@ -19,7 +19,6 @@ git pull
 cd src/training/RVM
 source .venv/bin/activate
 
-python -u make_eval_bank.py --dataset_path $DATA_DIR/geminin_drugs_full_vid_3.zarr \
-                            --split_config downstream_split.yaml \
+python -u make_eval_bank.py --dataset_path $DATA_DIR/geminin_drugs.zarr \
                             --output eval_bank/bank_v1.csv \
-                            --clips_per_video 200
+                            --clips_per_video 500

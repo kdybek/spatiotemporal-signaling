@@ -72,14 +72,19 @@ def sample_video_clips(rng, T, H, W, crop, span, n, min_gap, n_candidates=64):
     max_t = T - span
     if max_t < min_gap:
         raise ValueError(f"Video too short: {T} frames, need {span + min_gap}")
-    n_anchors = (max_t + 1) * (H - crop + 1) * (W - crop + 1)
+    # Start times with at least one partner time min_gap away (all of them in long videos, where
+    # the draws are then the same as rng.integers(0, max_t + 1)).
+    t1_options = np.array(
+        [t for t in range(max_t + 1) if t >= min_gap or t <= max_t - min_gap]
+    )
+    n_anchors = len(t1_options) * (H - crop + 1) * (W - crop + 1)
     if n_anchors < n:
         raise ValueError(f"Only {n_anchors} distinct anchors, need {n}")
 
     rows = []
     seen = set()
     while len(rows) < n:
-        t1 = int(rng.integers(0, max_t + 1))
+        t1 = int(t1_options[rng.integers(0, len(t1_options))])
         y1 = int(rng.integers(0, H - crop + 1))
         x1 = int(rng.integers(0, W - crop + 1))
         if (t1, y1, x1) in seen:
@@ -119,7 +124,6 @@ def _video_sort_key(name):
 
 def create_bank(
     zarr_path,
-    split_config,
     clip_size,
     acq_freq,
     clips_per_video,
@@ -128,30 +132,20 @@ def create_bank(
     seed,
     group="val",
 ):
-    """Builds the bank manifest.
+    """Builds the bank manifest from every video of the zarr group.
 
     Args:
-        split_config: Dict with experiment path lists (e.g. "train" / "test" from
-            downstream_split.yaml). The bank contains the videos of all listed experiments; the
-            list a video's experiment came from is kept in the `split_list` column.
         min_gap_frames: Minimum |t2 - t1| in clip frames (multiplied by the acquisition step).
 
     Returns:
         (bank DataFrame, list of skipped (video, reason)).
     """
-    path_to_list = {}
-    for list_name, paths in split_config.items():
-        for path in paths or []:
-            path_to_list[path] = list_name
-
     root = zarr.open(zarr_path, mode="r")[group]
     rows = []
     skipped = []
     for video in sorted(root, key=_video_sort_key):
         arr = root[video]
         meta = arr.attrs["Metadata"]
-        if meta["Path"] not in path_to_list:
-            continue
 
         try:
             step, crop, _ = get_clip_geometry(meta, clip_size, acq_freq)
@@ -173,7 +167,6 @@ def create_bank(
                     "video": video,
                     "rank": rank,
                     "experiment": experiment_name_from_metadata(meta),
-                    "split_list": path_to_list[meta["Path"]],
                     "cell_type": sanitize_cell_type(meta["Cell_type"]),
                     "treatment": meta["Inhibitor"],
                     "magnification": meta["Magnification"],
