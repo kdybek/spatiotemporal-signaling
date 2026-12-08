@@ -11,14 +11,11 @@
 #SBATCH --mem=8G
 
 export SCRATCH=~/myscratch
-export DATA_DIR=$SCRATCH/datasets
+export DATA_DIR=~/myimaging
 
-cd $SCRATCH/spatiotemporal-signaling/
-git restore .
-git pull
-cd src/training/RVM
+cd ~/spatiotemporal-signaling/src/training/RVM
 source .venv/bin/activate
 
-python -u make_eval_bank.py --dataset_path $DATA_DIR/geminin_drugs.zarr \
+python -u make_eval_bank.py --dataset_path $SCRATCH/geminin_drugs.zarr \
                             --output eval_bank/bank_v1.csv \
                             --clips_per_video 500
