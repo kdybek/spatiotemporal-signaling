@@ -126,16 +126,32 @@ def stratified_split(items, train_fraction, seed):
     return train_items, val_items
 
 
+def random_split(items, train_fraction, seed):
+    """Shuffles all items together and puts a (1 - train_fraction) share in the validation split."""
+    items = list(items)
+    rng = np.random.default_rng(seed)
+    rng.shuffle(items)
+    n_val = round(len(items) * (1 - train_fraction))
+
+    logging.info(f"Random split: {len(items)} items, {n_val} for validation, {len(items) - n_val} for training")
+
+    return items[n_val:], items[:n_val]
+
+
 def create_zarr_dataset(
         items,
         out_path,
         acq_freq,
         train_fraction,
-        seed
+        seed,
+        stratified=True,
 ):
     items = list(items)
 
-    train_items, val_items = stratified_split(items, train_fraction, seed)
+    if stratified:
+        train_items, val_items = stratified_split(items, train_fraction, seed)
+    else:
+        train_items, val_items = random_split(items, train_fraction, seed)
 
     root = zarr.open(out_path, mode='w')
 
@@ -211,6 +227,15 @@ def main():
         help="Random seed for reproducibility (default: 42)"
     )
 
+    parser.add_argument(
+        "--stratified",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Split within every (experiment, cell type, inhibitor) group, with at least one item of "
+             "each group in validation (default). With --no-stratified, all items are shuffled "
+             "together and split at random."
+    )
+
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -227,7 +252,9 @@ def main():
 
     logging.info(f"Loaded {len(items)} items from PKL.")
 
-    create_zarr_dataset(items, args.output, args.acq_freq, args.train_fraction, args.seed)
+    create_zarr_dataset(
+        items, args.output, args.acq_freq, args.train_fraction, args.seed, stratified=args.stratified
+    )
 
     logging.info(f"Zarr dataset created at {args.output}")
 
