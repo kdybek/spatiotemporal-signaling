@@ -312,6 +312,7 @@ def main(_):
         per_frame_butterworth=FLAGS.per_frame_butterworth,
         channel_names_list=channel_names,
     )
+    transform_pipeline.check_experiments(bank["experiment"])
     reader = BankClipReader(
         zarr_path=FLAGS.dataset_path,
         clip_size=FLAGS.clip_size,

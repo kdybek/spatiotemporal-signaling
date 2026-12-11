@@ -220,6 +220,30 @@ class TransformPipeline:
                 for experiment, channel_stats in EXPERIMENT_CHANNEL_STATS.items()
             }
 
+    def check_experiments(self, experiments):
+        """Raise if experiment_norm is used and some experiments have no normalization statistics.
+
+        Called before training / evaluation so a missing experiment fails at startup instead of
+        when its first clip is drawn.
+
+        Args:
+            experiments: Iterable of experiment names or video metadata dicts.
+        """
+        if "experiment_norm" not in self.transform_names_list:
+            return
+        counts = {}
+        for item in experiments:
+            name = experiment_name_from_metadata(item) if isinstance(item, dict) else item
+            counts[name] = counts.get(name, 0) + 1
+        missing = sorted(name for name in counts if name not in self.experiment_stats)
+        if missing:
+            listing = "\n".join(f"  {name} ({counts[name]} videos)" for name in missing)
+            raise ValueError(
+                f"experiment_norm: no normalization statistics for {len(missing)} experiment(s):\n"
+                f"{listing}\nCompute them with examine_dataset.py and add them to "
+                "utils/normalization_stats.py, or drop experiment_norm from --transforms."
+            )
+
     def _stats_arrays(self, channel_stats):
         mean = np.array([channel_stats[name]["mean"] for name in self.channel_names_list], dtype=np.float32)
         std = np.array([channel_stats[name]["std"] for name in self.channel_names_list], dtype=np.float32)
@@ -259,8 +283,7 @@ class TransformPipeline:
 class ZarrVideoDataset():
     def __init__(
         self,
-        root,
-        video_names,
+        videos,
         clip_frames,
         clip_size,
         acq_freq,
@@ -269,8 +292,12 @@ class ZarrVideoDataset():
         augment,
         random_crop,
     ):
-        self.root = root
-        self.video_names = video_names
+        """
+        Args:
+            videos: List of (zarr_group, video_name) pairs. The groups may come from different
+                zarr files, so one dataset can combine several datasets.
+        """
+        self.videos = videos
         self.clip_frames = clip_frames
         self.clip_size = clip_size
         self.acq_freq = acq_freq
@@ -280,12 +307,12 @@ class ZarrVideoDataset():
         self.random_crop = random_crop
 
     def __len__(self):
-        return len(self.video_names)
+        return len(self.videos)
 
     def __getitem__(self, idx):
-        video_name = self.video_names[idx]
+        group, video_name = self.videos[idx]
         video, channel_inds = get_clip(
-            self.root,
+            group,
             video_name,
             self.clip_frames,
             self.clip_size,
@@ -294,7 +321,7 @@ class ZarrVideoDataset():
             self.random_crop,
         )
 
-        metadata = self.root[video_name].attrs["Metadata"]
+        metadata = group[video_name].attrs["Metadata"]
 
         video = video.astype("float32")
         video = self.transform_pipeline(video, metadata)
@@ -311,11 +338,7 @@ class ZarrVideoDataset():
         return video, channel_inds, metadata
 
     def get_all_metadata(self):
-        all_metadata = []
-        for video_name in self.video_names:
-            metadata = self.root[video_name].attrs["Metadata"]
-            all_metadata.append(metadata)
-        return all_metadata
+        return [group[video_name].attrs["Metadata"] for group, video_name in self.videos]
 
 
 # Usefull for debugging
@@ -367,7 +390,15 @@ def create_train_val_datasets(
     augment_val=False,
     random_crop_train=True,
     random_crop_val=True,
+    extra_train_zarr_paths=(),
 ):
+    """
+    Args:
+        zarr_path: Main dataset. Its "train" group is used for training and its "val" group for
+            validation (and the eval bank refers to its videos).
+        extra_train_zarr_paths: Additional zarr datasets whose "train" groups are added to the
+            training set. Their "val" groups are not used.
+    """
     '''
     return create_train_val_dummy_datasets(
         clip_frames=clip_frames,
@@ -377,12 +408,8 @@ def create_train_val_datasets(
     )
     '''
 
-    root = zarr.open(zarr_path, mode="r")
-    train_root = root["train"]
-    val_root = root["val"]
-
-    def get_valid_video_names(zarr_group):
-        valid_video_names = []
+    def get_valid_videos(zarr_group, label):
+        valid_videos = []
         for video_name in zarr_group:
             try:
                 get_clip(
@@ -396,21 +423,29 @@ def create_train_val_datasets(
                     validation=True,
                 )
             except Exception as e:
-                print(f"Skipping video {video_name} due to error: {e}")
+                print(f"Skipping video {label}/{video_name} due to error: {e}")
                 continue
 
-            valid_video_names.append(video_name)
-        return valid_video_names
+            valid_videos.append((zarr_group, video_name))
+        return valid_videos
 
-    train_video_names = get_valid_video_names(train_root)
-    val_video_names = get_valid_video_names(val_root)
+    root = zarr.open(zarr_path, mode="r")
+    train_videos = get_valid_videos(root["train"], f"{zarr_path}/train")
+    val_videos = get_valid_videos(root["val"], f"{zarr_path}/val")
+    print(f"{zarr_path}: {len(train_videos)} train videos, {len(val_videos)} val videos.")
 
-    print(f"Using {len(train_video_names)} videos for training and {
-          len(val_video_names)} videos for testing.")
+    for extra_path in extra_train_zarr_paths:
+        extra_root = zarr.open(extra_path, mode="r")
+        if "train" not in extra_root:
+            raise ValueError(f"Extra training dataset {extra_path} has no 'train' group.")
+        extra_videos = get_valid_videos(extra_root["train"], f"{extra_path}/train")
+        print(f"{extra_path}: {len(extra_videos)} extra train videos.")
+        train_videos.extend(extra_videos)
+
+    print(f"Using {len(train_videos)} videos for training and {len(val_videos)} videos for testing.")
 
     train_dataset = ZarrVideoDataset(
-        root=train_root,
-        video_names=train_video_names,
+        videos=train_videos,
         clip_frames=clip_frames,
         clip_size=clip_size,
         acq_freq=acq_freq,
@@ -421,8 +456,7 @@ def create_train_val_datasets(
     )
 
     val_dataset = ZarrVideoDataset(
-        root=val_root,
-        video_names=val_video_names,
+        videos=val_videos,
         clip_frames=clip_frames,
         clip_size=clip_size,
         acq_freq=acq_freq,
@@ -430,6 +464,11 @@ def create_train_val_datasets(
         transform_pipeline=transform_pipeline,
         augment=augment_val,
         random_crop=random_crop_val,
+    )
+
+    # Fail now rather than at the first clip of an experiment without statistics.
+    transform_pipeline.check_experiments(
+        train_dataset.get_all_metadata() + val_dataset.get_all_metadata()
     )
 
     return train_dataset, val_dataset

@@ -61,6 +61,12 @@ flags.DEFINE_list(
 )
 
 flags.DEFINE_string("dataset_path", "toy_dataset.zarr", "Path to the train dataset.")
+flags.DEFINE_list(
+    "extra_train_datasets",
+    [],
+    "Comma-separated zarr datasets whose 'train' groups are added to the training set. Validation, "
+    "reconstructions and the eval bank use only --dataset_path.",
+)
 flags.DEFINE_string("save_dir", "checkpoints", "Directory to save model checkpoints.")
 
 flags.DEFINE_float("learning_rate", 1e-4, "Learning rate for the optimizer.")
@@ -196,12 +202,14 @@ def main(_):
             acq_freq=FLAGS.acq_freq,
             channel_names_list=FLAGS.channel_names.split(),
             transform_pipeline=transform_pipeline,
+            extra_train_zarr_paths=FLAGS.extra_train_datasets,
         )
     )
 
     if FLAGS.eval_bank is not None:
         check_bank_compatible(FLAGS.eval_bank, FLAGS.dataset_path, FLAGS.clip_size, FLAGS.acq_freq)
         bank = load_bank(FLAGS.eval_bank, max_clips_per_video=FLAGS.downstream_clips_per_video)
+        transform_pipeline.check_experiments(bank["experiment"])
         bank_reader = BankClipReader(
             zarr_path=FLAGS.dataset_path,
             clip_size=FLAGS.clip_size,
