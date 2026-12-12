@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from queue import Queue, Full
 from threading import Event
 
-from utils.normalization_stats import GLOBAL_CHANNEL_STATS, EXPERIMENT_CHANNEL_STATS
+from utils.normalization_stats import EXPERIMENT_CHANNEL_STATS, GEMININ_DRUGS_GLOBAL_CHANNEL_STATS
 
 
 def percentile_norm(video):
@@ -190,7 +190,7 @@ class TransformPipeline:
         Args:
             transform_names_list: Transforms applied in order. Supported: percentile_norm, arcsinh,
                 log1p, butterworth, global_norm, experiment_norm.
-                global_norm / experiment_norm standardize each channel with the dataset-wide /
+                global_norm / experiment_norm standardize each channel with the geminin_drugs dataset-wide /
                 per-experiment statistics from utils/normalization_stats.py. Those statistics were
                 computed after "arcsinh butterworth", so use them as the last step of that pipeline.
             channel_names_list: Channel order of the videos (C axis). Required for global_norm and
@@ -208,15 +208,15 @@ class TransformPipeline:
                 raise ValueError(
                     f"channel_names_list is required for the {STATS_NORM_TRANSFORMS} transforms."
                 )
-            unknown = [name for name in channel_names_list if name not in GLOBAL_CHANNEL_STATS]
+            unknown = [name for name in channel_names_list if name not in GEMININ_DRUGS_GLOBAL_CHANNEL_STATS]
             if unknown:
                 raise ValueError(f"No normalization statistics for channels {unknown}.")
 
-            self.global_mean, self.global_std = self._stats_arrays(GLOBAL_CHANNEL_STATS)
+            self.global_mean, self.global_std = self._stats_arrays(GEMININ_DRUGS_GLOBAL_CHANNEL_STATS)
             # Channels not recorded in an experiment fall back to the global statistics. Their
             # (placeholder) data is never fed to the model, since channel_inds excludes them.
             self.experiment_stats = {
-                experiment: self._stats_arrays({**GLOBAL_CHANNEL_STATS, **channel_stats})
+                experiment: self._stats_arrays({**GEMININ_DRUGS_GLOBAL_CHANNEL_STATS, **channel_stats})
                 for experiment, channel_stats in EXPERIMENT_CHANNEL_STATS.items()
             }
 

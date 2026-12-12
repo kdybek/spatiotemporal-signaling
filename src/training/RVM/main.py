@@ -112,7 +112,7 @@ flags.DEFINE_string(
     "arcsinh butterworth percentile_norm",
     "Space-separated list of transforms to apply to the videos. Supported: percentile_norm, arcsinh, "
     "log1p, butterworth, global_norm, experiment_norm. global_norm / experiment_norm standardize each "
-    "channel with the dataset-wide / per-experiment stats in utils/normalization_stats.py, which were "
+    "channel with the geminin_drugs dataset-wide / per-experiment stats in utils/normalization_stats.py, which were "
     "computed after 'arcsinh butterworth' (e.g. use 'arcsinh butterworth experiment_norm').",
 )
 flags.DEFINE_float("arcsinh_cofactor", 5.0, "Cofactor for arcsinh transform.")
